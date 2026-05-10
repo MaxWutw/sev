@@ -11,3 +11,6 @@ pub mod guest;
 
 #[cfg(any(feature = "sev", feature = "snp"))]
 pub(crate) mod linux;
+
+#[cfg(target_os = "freebsd")]
+pub mod freebsd;

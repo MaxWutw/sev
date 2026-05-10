@@ -100,7 +100,7 @@ pub mod launch;
     any(feature = "openssl", feature = "crypto_nossl")
 ))]
 pub mod measurement;
-#[cfg(all(target_os = "linux", feature = "openssl", feature = "sev"))]
+#[cfg(all(feature = "openssl", feature = "sev"))]
 pub mod session;
 mod util;
 pub mod vmsa;

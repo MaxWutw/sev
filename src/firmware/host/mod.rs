@@ -67,7 +67,7 @@ impl std::fmt::Display for Identifier {
     }
 }
 
-/// A handle to the SEV platform.
+/// A handle to the SEV platform for Linux.
 #[cfg(target_os = "linux")]
 pub struct Firmware(File);
 
@@ -327,6 +327,171 @@ impl Firmware {
 }
 
 #[cfg(target_os = "linux")]
+impl AsRawFd for Firmware {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+
+// On FreeBSD the SEV platform is exposed through the asp(4) driver. We expose
+// the same `Firmware` public API as the Linux backend, but only support a
+// subset of operations: PLATFORM_STATUS and PDH_CERT_EXPORT. Provisioning
+// operations (PEK_GEN, PEK_CERT_IMPORT, PDH_GEN, PLATFORM_RESET) are not yet
+// wired through the driver and currently return ENOTSUP.
+
+#[cfg(target_os = "freebsd")]
+use crate::error::*;
+
+#[cfg(all(feature = "sev", target_os = "freebsd"))]
+use crate::certs::sev::sev::{Certificate, Chain};
+
+#[cfg(all(feature = "sev", target_os = "freebsd"))]
+pub use crate::firmware::linux::host::types::PlatformStatusFlags;
+
+#[cfg(target_os = "freebsd")]
+use std::os::unix::io::{AsRawFd, RawFd};
+
+#[cfg(target_os = "freebsd")]
+use super::freebsd::host::ioctl::AspFirmware;
+
+/// A handle to the SEV platform on FreeBSD.
+///
+/// Wraps an open file descriptor on `/dev/sev` provided by the asp(4)
+/// driver. Drop closes the descriptor.
+#[cfg(target_os = "freebsd")]
+pub struct Firmware(AspFirmware);
+
+#[cfg(target_os = "freebsd")]
+impl Firmware {
+    /// Open a handle to the SEV platform via `/dev/sev`.
+    pub fn open() -> std::io::Result<Firmware> {
+        Ok(Firmware(AspFirmware::open()?))
+    }
+
+    /// Query the platform status (PLATFORM_STATUS command).
+    #[cfg(feature = "sev")]
+    pub fn platform_status(&mut self) -> Result<Status, UserApiError> {
+        let raw = self.0.platform_status().map_err(UserApiError::IOError)?;
+
+        // Decode the cfges_build u32 per SEV API spec Table 24:
+        //   bit 0      = CONFIG.ES
+        //   bits 31:24 = BUILD
+        let es_enabled = (raw.cfges_build & 0x1) != 0;
+        let build_id = ((raw.cfges_build >> 24) & 0xFF) as u8;
+        let owned = (raw.owner & 0x1) != 0;
+
+        let mut flags = PlatformStatusFlags::default();
+        if owned {
+            flags |= PlatformStatusFlags::OWNED;
+        }
+        if es_enabled {
+            flags |= PlatformStatusFlags::ENCRYPTED_STATE;
+        }
+
+        Ok(Status {
+            build: crate::firmware::host::types::Build {
+                version: crate::firmware::host::types::Version {
+                    major: raw.api_major,
+                    minor: raw.api_minor,
+                },
+                build: build_id,
+            },
+            guests: raw.guest_count,
+            flags,
+            state: match raw.state {
+                0 => State::Uninitialized,
+                1 => State::Initialized,
+                2 => State::Working,
+                _ => return Err(SevError::InvalidPlatformState)?,
+            },
+        })
+    }
+
+    /// Export the SEV certificate chain (PDH_CERT_EXPORT command).
+    #[cfg(feature = "sev")]
+    pub fn pdh_cert_export(&mut self) -> Result<Chain, UserApiError> {
+        let (pdh_bytes, chain_bytes) =
+            self.0.pdh_cert_export().map_err(UserApiError::IOError)?;
+
+        const SZ: usize = std::mem::size_of::<Certificate>();
+        if pdh_bytes.len() < SZ || chain_bytes.len() < SZ * 3 {
+            return Err(UserApiError::IOError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "asp(4) returned a shorter cert payload than the SEV spec dictates",
+            )));
+        }
+
+        // SAFETY: Certificate is `repr(C)` with no padding-sensitive fields,
+        // and the kernel guarantees exactly SZ bytes per cert.
+        let pdh: Certificate =
+            unsafe { std::ptr::read(pdh_bytes.as_ptr() as *const _) };
+        let pek: Certificate =
+            unsafe { std::ptr::read(chain_bytes.as_ptr() as *const _) };
+        let oca: Certificate =
+            unsafe { std::ptr::read(chain_bytes.as_ptr().add(SZ) as *const _) };
+        let cek: Certificate =
+            unsafe { std::ptr::read(chain_bytes.as_ptr().add(SZ * 2) as *const _) };
+
+        Ok(Chain { pdh, pek, oca, cek })
+    }
+
+    /// Reset the platform persistent state. Not yet supported on FreeBSD.
+    #[cfg(feature = "sev")]
+    pub fn platform_reset(&mut self) -> Result<(), UserApiError> {
+        Err(UserApiError::IOError(std::io::Error::from_raw_os_error(
+            libc::ENOTSUP,
+        )))
+    }
+
+    /// Generate a new Platform Endorsement Key. Not yet supported on FreeBSD.
+    #[cfg(feature = "sev")]
+    pub fn pek_generate(&mut self) -> Result<(), UserApiError> {
+        Err(UserApiError::IOError(std::io::Error::from_raw_os_error(
+            libc::ENOTSUP,
+        )))
+    }
+
+    /// Request a CSR for the PEK. Not yet supported on FreeBSD.
+    #[cfg(feature = "sev")]
+    pub fn pek_csr(&mut self) -> Result<Certificate, UserApiError> {
+        Err(UserApiError::IOError(std::io::Error::from_raw_os_error(
+            libc::ENOTSUP,
+        )))
+    }
+
+    /// Generate a new PDH key pair. Not yet supported on FreeBSD.
+    #[cfg(feature = "sev")]
+    pub fn pdh_generate(&mut self) -> Result<(), UserApiError> {
+        Err(UserApiError::IOError(std::io::Error::from_raw_os_error(
+            libc::ENOTSUP,
+        )))
+    }
+
+    /// Take ownership of the SEV platform. Not yet supported on FreeBSD.
+    #[cfg(feature = "sev")]
+    pub fn pek_cert_import(
+        &mut self,
+        _pek: &Certificate,
+        _oca: &Certificate,
+    ) -> Result<(), UserApiError> {
+        Err(UserApiError::IOError(std::io::Error::from_raw_os_error(
+            libc::ENOTSUP,
+        )))
+    }
+
+    /// Get the unique CPU identifier.
+    ///
+    /// Requires the asp(4) driver to support `ASP_IOC_GET_ID`.
+    /// If the driver does not support this ioctl, returns an IOError.
+    #[cfg(any(feature = "sev", feature = "snp"))]
+    pub fn get_identifier(&mut self) -> Result<Identifier, UserApiError> {
+        let id = self.0.get_id().map_err(UserApiError::IOError)?;
+        Ok(Identifier(id))
+    }
+}
+
+#[cfg(target_os = "freebsd")]
 impl AsRawFd for Firmware {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()

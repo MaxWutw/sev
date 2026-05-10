@@ -5,11 +5,13 @@
 //! right order.
 
 use crate::{
-    error::{FirmwareError, SevError},
     firmware::host::Version,
     parser::{Decoder, Encoder},
     util::{TypeLoad, TypeSave},
 };
+
+#[cfg(target_os = "linux")]
+use crate::error::{FirmwareError, SevError};
 
 #[cfg(target_os = "linux")]
 use crate::launch::linux::ioctl::*;
@@ -17,33 +19,45 @@ use crate::launch::linux::ioctl::*;
 use crate::launch::linux::{sev::*, shared::*};
 use crate::*;
 
-use std::{convert::TryFrom, mem::MaybeUninit, os::unix::io::AsRawFd, result::Result};
+#[cfg(target_os = "linux")]
+use std::{convert::TryFrom, mem::MaybeUninit, os::unix::io::AsRawFd};
+use std::result::Result;
 
 use bitflags::bitflags;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+// ============================================================
+// Linux-only: KVM-based Launcher state machine
+// ============================================================
+
 /// Launcher type-state that indicates a brand new launch.
+#[cfg(target_os = "linux")]
 pub struct New;
 
 /// Launcher type-state that indicates an in-progress launch.
+#[cfg(target_os = "linux")]
 pub struct Started(Handle);
 
 /// Launcher type-state that indicates the availability of a measurement.
+#[cfg(target_os = "linux")]
 pub struct Measured(Handle, Measurement);
 
 /// Launcher type-state that indicates the launcher is finished launching, and it's attestation
 /// report can be fetched.
+#[cfg(target_os = "linux")]
 pub struct Finished;
 
 /// Facilitates the correct execution of the SEV launch process.
+#[cfg(target_os = "linux")]
 pub struct Launcher<T, U: AsRawFd, V: AsRawFd> {
     state: T,
     vm_fd: U,
     sev: V,
 }
 
+#[cfg(target_os = "linux")]
 impl<T, U: AsRawFd, V: AsRawFd> Launcher<T, U, V> {
     /// Give access to the vm fd to create vCPUs or such.
     pub fn as_mut_vmfd(&mut self) -> &mut U {
@@ -51,6 +65,7 @@ impl<T, U: AsRawFd, V: AsRawFd> Launcher<T, U, V> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<U: AsRawFd, V: AsRawFd> Launcher<New, U, V> {
     /// Begin the SEV launch process.
     pub fn new(kvm: U, sev: V) -> Result<Self, FirmwareError> {
@@ -107,6 +122,7 @@ impl<U: AsRawFd, V: AsRawFd> Launcher<New, U, V> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<U: AsRawFd, V: AsRawFd> Launcher<Started, U, V> {
     /// Encrypt guest data with its VEK.
     pub fn update_data(&mut self, data: &[u8]) -> Result<(), FirmwareError> {
@@ -172,6 +188,7 @@ impl<U: AsRawFd, V: AsRawFd> Launcher<Started, U, V> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<U: AsRawFd, V: AsRawFd> Launcher<Measured, U, V> {
     /// Get the measurement that the SEV platform recorded.
     pub fn measurement(&self) -> Measurement {
@@ -219,6 +236,7 @@ impl<U: AsRawFd, V: AsRawFd> Launcher<Measured, U, V> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<U: AsRawFd, V: AsRawFd> Launcher<Finished, U, V> {
     /// Get the attestation report of the VM.
     pub fn report(&mut self, mnonce: [u8; 16]) -> Result<Vec<u8>, FirmwareError> {
@@ -249,6 +267,10 @@ impl<U: AsRawFd, V: AsRawFd> Launcher<Finished, U, V> {
         Ok(bytes)
     }
 }
+
+// ============================================================
+// Platform-independent data types
+// ============================================================
 
 bitflags! {
     /// Configurable SEV Policy options.
